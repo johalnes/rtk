@@ -64,7 +64,8 @@ fn summaries_preserve_diagnostics_exit_codes_and_recover_exact_raw() {
             "{text}"
         );
         assert!(text.contains("Failed") && text.contains("Summary: 3 total"));
-        assert!(text.contains(ERROR), "{text}");
+        assert_eq!(out.stderr, ERROR.as_bytes());
+        assert!(!text.contains(ERROR));
         let hash = text
             .split("[full output: rtk recall ")
             .nth(1)
@@ -85,15 +86,73 @@ fn no_recovery_keeps_raw_instead_of_hiding_results() {
         .env("RTK_RECALL", "0")
         .output()
         .unwrap();
-    assert_eq!(stdout(&out).trim_end(), format!("{RAW}{ERROR}").trim_end());
+    assert_eq!(stdout(&out), RAW);
+    assert_eq!(out.stderr, ERROR.as_bytes());
+}
+
+#[test]
+fn partial_recovery_never_hides_results() {
+    for mode in ["sqlite", "tee"] {
+        let dir = setup(RAW);
+        let config = dir.path().join(if cfg!(target_os = "macos") {
+            "Library/Application Support/rtk"
+        } else {
+            "config/rtk"
+        });
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join("config.toml"),
+            format!(
+                "[retriever]\nmode = \"{mode}\"\nmax_entry_bytes = 100\ntee_max_file_size = 100\n"
+            ),
+        )
+        .unwrap();
+        let out = command(dir.path(), &["dbt", "run"]).output().unwrap();
+        assert_eq!(stdout(&out), RAW, "{mode}");
+        assert_eq!(out.stderr, ERROR.as_bytes());
+    }
+}
+
+#[test]
+fn project_json_and_console_json_keep_both_streams_exact() {
+    let json = "{ \"info\": \"run\" }\n\n{ \"info\": \"done\" }";
+    let dir = setup_case(json, ERROR);
+    for format in ["", "JSON"] {
+        let out = command(dir.path(), &["dbt", "build"])
+            .env("DBT_LOG_FORMAT", format)
+            .env("DBT_EXIT", "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(stdout(&out), json);
+        assert_eq!(out.stderr, ERROR.as_bytes());
+    }
+}
+
+#[test]
+fn core_seed_and_file_logging_keep_model_messages() {
+    let raw = "12:00:00  Completed with stale partitions. Do not publish.\n12:00:00  Found 12 failed upstream tests requiring review.\n12:00:00  1 of 2 OK created sql view model main.sample .... [OK in 0.03s]\n12:00:00  2 of 2 OK loaded seed file main.testseed .... [INSERT 2 in 0.02s]\n12:00:00  Done. PASS=2 WARN=0 ERROR=0 SKIP=0 NO-OP=0 REUSED=0 TOTAL=2\n";
+    let dir = setup_case(raw, "");
+    let out = command(dir.path(), &["dbt", "build"])
+        .env("DBT_LOG_FORMAT_FILE", "json")
+        .env("DBT_DEBUG", "false")
+        .env("DBT_QUIET", "0")
+        .output()
+        .unwrap();
+    let text = stdout(&out);
+    assert!(text.contains("Completed with stale partitions. Do not publish."));
+    assert!(text.contains("Found 12 failed upstream tests requiring review."));
+    assert!(!text.contains("of 2 OK"));
+    assert_v1_recall(dir.path(), raw, &text);
 }
 
 #[test]
 fn inconsistent_summary_keeps_individual_results() {
     let dir = setup(&RAW.replace("1 success", "2 success"));
-    let text = stdout(&command(dir.path(), &["dbt", "run"]).output().unwrap());
+    let out = command(dir.path(), &["dbt", "run"]).output().unwrap();
+    let text = stdout(&out);
     assert!(text.contains("Succeeded") && text.contains("Skipped"));
-    assert!(text.contains(ERROR));
+    assert_eq!(out.stderr, ERROR.as_bytes());
 }
 
 #[test]
@@ -108,7 +167,8 @@ fn unavailable_recovery_store_keeps_raw_instead_of_hiding_results() {
         .unwrap();
     let text = stdout(&out);
     assert!(!text.contains("rtk recall"), "{text}");
-    assert_eq!(text.trim_end(), format!("{RAW}{ERROR}").trim_end());
+    assert_eq!(text, RAW);
+    assert_eq!(out.stderr, ERROR.as_bytes());
 }
 
 #[test]
@@ -188,7 +248,7 @@ fn selected_commands_filter_like_bare_and_forward_exact_argv() {
         text.contains("Failed") && text.contains("Summary: 3 total"),
         "{text}"
     );
-    assert!(text.contains(ERROR.trim()), "{text}");
+    assert_eq!(out.stderr, ERROR.as_bytes());
     assert!(text.contains("rtk recall"), "{text}");
     assert_eq!(
         fs::read_to_string(dir.path().join("argv.txt")).unwrap(),
@@ -215,6 +275,7 @@ fn assert_real_case(raw: (&str, &str, &str), subcommand: &str) {
     let out = command(dir.path(), &["dbt", subcommand]).output().unwrap();
     assert_eq!(out.status.code(), Some(0));
     let text = stdout(&out);
+    assert_eq!(out.stderr, raw.1.as_bytes());
     assert_eq!(text, raw.2);
     let hash = text
         .split("[full output: rtk recall ")
@@ -243,8 +304,7 @@ fn real_edited_test_capture_filters_started_noise_and_elides_results() {
 // versions, counts, line shapes and byte structure are preserved, including
 // the leading ESC[0m and the color codes that `strip_ansi` must remove before
 // line matching. v1 logs everything to stdout, so there is no .stderr
-// fixture (mirroring the dbt_cloud_* captures above, which also carry no
-// stderr). Binary assertions here pin behavior, not an expected-output file.
+// fixture.
 const V1_RUN_RAW: &str = include_str!("fixtures/dbt_v1_run_raw.txt");
 const V1_TEST_RAW: &str = include_str!("fixtures/dbt_v1_test_raw.txt");
 const V1_BUILD_RAW: &str = include_str!("fixtures/dbt_v1_build_raw.txt");
@@ -456,11 +516,11 @@ const V1_RULES: [&str; 8] = [
     r"^\d\d:\d\d:\d\d\s+Running with dbt=",
     r"^\d\d:\d\d:\d\d\s+Registered adapter:",
     r"^\d\d:\d\d:\d\d\s+Unable to do partial parsing",
-    r"^\d\d:\d\d:\d\d\s+Found \d+ .*(models|tests|sources)",
+    r"^\d\d:\d\d:\d\d\s+Found (?:\d+ [a-z ]+, )*\d+ macros?$",
     r"^\d\d:\d\d:\d\d\s+Concurrency: \d+ threads",
     r"^\d\d:\d\d:\d\d\s+\d+ of \d+ START .* \[RUN\]$",
     r"^\d\d:\d\d:\d\d\s+Finished running .* in \d+ hours",
-    r"^\d\d:\d\d:\d\d\s+Completed (successfully|with )",
+    r"^\d\d:\d\d:\d\d\s+Completed (?:successfully|with (?:\d+ errors?, (?:\d+ partial success(?:es)?, )?and )?\d+ warnings?:)$",
 ];
 
 const V1_FIXTURES: [&str; 5] = [

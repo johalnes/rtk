@@ -8,7 +8,7 @@
 //! tee file, breaking recovery.
 //! dbt and nested RTK commands inherit stdio so authentication prompts remain
 //! visible and output already filtered by RTK is not captured a second time.
-//! Unknown uv option layouts also pass through, since the child may be interactive.
+//! When options are unknown, keep potential dbt/rtk prompts live.
 
 use crate::core::runner;
 use crate::core::stream::{self, FilterMode, StdinMode};
@@ -63,16 +63,24 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
         eprintln!("Running: {}", original_cmd);
     }
 
-    if args.first().map(String::as_str) != Some("run")
-        || crate::discover::registry::uv_run_command(&args[1..]).is_none_or(|program| {
-            matches!(
-                std::path::Path::new(program)
-                    .file_name()
-                    .and_then(|name| name.to_str()),
-                Some("dbt" | "dbt.exe" | "rtk" | "rtk.exe")
-            )
-        })
-    {
+    let needs_stdio = |program: &String| {
+        matches!(
+            std::path::Path::new(program)
+                .file_name()
+                .and_then(|name| name.to_str()),
+            Some("dbt" | "dbt.exe" | "rtk" | "rtk.exe")
+        )
+    };
+    let passthrough = match args.split_first() {
+        Some((sub, rest)) if sub == "run" && !rest.is_empty() => {
+            match crate::discover::registry::uv_run_index(rest.iter().map(String::as_str)) {
+                Some(i) => needs_stdio(&rest[i]),
+                None => rest.iter().any(needs_stdio),
+            }
+        }
+        _ => true,
+    };
+    if passthrough {
         let status = cmd.status().context("Failed to run uv")?;
         timer.track_passthrough(&original_cmd, &format!("{rtk_cmd} (passthrough)"));
         return Ok(exit_code_from_status(&status, "uv"));

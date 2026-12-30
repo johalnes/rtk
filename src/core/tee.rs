@@ -67,12 +67,28 @@ pub fn tee_and_hint(raw: &str, command_slug: &str, exit_code: i32) -> Option<Str
 }
 
 pub fn force_tee_hint(content: &str, command_slug: &str) -> Option<String> {
+    force_hint(content, command_slug, false)
+}
+
+/// A partial archive cannot recover every suppressed dbt result.
+pub fn complete_tee_hint(content: &str, command_slug: &str) -> Option<String> {
+    force_hint(content, command_slug, true)
+}
+
+fn force_hint(content: &str, command_slug: &str, require_full: bool) -> Option<String> {
     if content.is_empty() {
         return None;
     }
     let (mode, cfg) = active()?;
     match mode {
         RecoveryMode::Disabled => None,
+        RecoveryMode::Sqlite if require_full && content.len() > cfg.max_entry_bytes => None,
+        RecoveryMode::Tee
+            if require_full
+                && (content.len() > cfg.tee_max_file_size || cfg.tee_max_files == 0) =>
+        {
+            None
+        }
         RecoveryMode::Tee => super::tee_file::force_tee_hint(&cfg, content, command_slug)
             .inspect(|_| retriever::record_tee_elision(&cfg, command_slug)),
         RecoveryMode::Sqlite => store_hint(&cfg, content, command_slug, None),

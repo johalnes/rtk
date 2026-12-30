@@ -904,7 +904,7 @@ fn ansi_c_quote_defeats_lexer(cmd: &str) -> bool {
     false
 }
 
-fn quotes_balanced(cmd: &str) -> bool {
+pub(crate) fn quotes_balanced(cmd: &str) -> bool {
     let mut scan = QuoteScan::new(cmd);
     scan.by_ref().for_each(drop);
     scan.balanced()
@@ -1663,23 +1663,23 @@ fn rewrite_segment_inner(
             {
                 return Some(format!("{} {}", prefix, rewritten));
             }
-            // `uv run --locked dbt run …`: skip uv options to find the inner
-            // command, then splice the rewrite back after the options so uv
-            // flags stay with uv (`uv run --locked rtk dbt run …`).
-            if prefix == "uv run"
-                && let Some((opts_end, inner_start)) = split_uv_run_opts(rest)
-            {
-                let inner = &rest[inner_start..];
-                if let Some(rewritten) =
-                    rewrite_segment_inner(inner, excluded, transparent_prefixes, context, depth + 1)
+            if prefix == "uv run" && rest.starts_with('-') && quotes_balanced(rest) {
+                let words = split_token_spans(rest);
+                if let Some(i) = uv_run_index(words.iter().map(|&(word, _)| word))
+                    && let Some(rewritten) = rewrite_segment_inner(
+                        &rest[words[i].1..],
+                        excluded,
+                        transparent_prefixes,
+                        context,
+                        depth + 1,
+                    )
                 {
-                    // A bare `--` separator leaves no options to splice back;
-                    // emitting the empty segment would double the space.
-                    let opts = rest[..opts_end].trim();
-                    if opts.is_empty() {
-                        return Some(format!("{prefix} {rewritten}"));
-                    }
-                    return Some(format!("{prefix} {opts} {rewritten}"));
+                    let opts = rest[..words[i].1].trim_end();
+                    return Some(if opts == "--" {
+                        format!("{prefix} {rewritten}")
+                    } else {
+                        format!("{prefix} {opts} {rewritten}")
+                    });
                 }
             }
             // #2768: falling through re-tests the full prefixed string, which is
@@ -2035,135 +2035,39 @@ fn strip_word_prefix<'a>(cmd: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
-/// `uv run` boolean flags (no value). Only listed flags are skipped when
-/// searching for the inner command; unknown flags stop the scan so the whole
-/// invocation falls through to the `uv` handler untouched (pinned by
-/// `test_rewrite_uv_run_options_are_passed_through`).
-const UV_RUN_FLAG_OPTS: &[&str] = &[
-    "--locked",
-    "--frozen",
-    "--no-sync",
-    "--offline",
-    "--no-progress",
-    "--quiet",
-    "-q",
-    "--verbose",
-    "--isolated",
-    "--no-project",
-    "--no-env-file",
-    "--refresh",
-    "--no-refresh",
-];
-
-/// `uv run` options taking a separate value (`--project myproj`).
-const UV_RUN_VALUE_OPTS: &[&str] = &[
-    "--project",
-    "--directory",
-    "--package",
-    "--with",
-    "--with-requirements",
-    "--python",
-    "--env-file",
-    "--group",
-    "--extra",
-];
-
-/// True for a known `uv run` option token (`--locked`, `--project=x`, `-q`).
-/// `-v` clusters are uv verbosity, safe to skip. Anything else (e.g.
-/// `--unknown`, `-m`, `--module`) is not ours → stop scanning.
-fn is_uv_run_opt(token: &str) -> bool {
-    if token == "--" || !token.starts_with('-') || token == "-" {
-        return false;
-    }
-    if token.contains('=') {
-        let name = token.split_once('=').map_or(token, |(name, _)| name);
-        return UV_RUN_FLAG_OPTS.contains(&name) || UV_RUN_VALUE_OPTS.contains(&name);
-    }
-    if UV_RUN_FLAG_OPTS.contains(&token) || UV_RUN_VALUE_OPTS.contains(&token) {
-        return true;
-    }
-    // Short `-v` clusters (`-v`, `-vvv`) are uv verbosity.
-    token.len() > 1 && token[1..].chars().all(|c| c == 'v')
-}
-
-/// Find the executable after known `uv run` options using intact argv tokens.
-/// Unknown options bypass detection, as they do in the hook rewrite scanner.
-pub(crate) fn uv_run_command(args: &[String]) -> Option<&str> {
-    let mut args = args.iter();
-    while let Some(token) = args.next() {
-        if token == "--" {
-            return args.next().map(String::as_str);
-        }
-        if !token.starts_with('-') || token == "-" {
-            return Some(token);
-        }
-        if !is_uv_run_opt(token) {
-            return None;
-        }
-        if !token.contains('=') && UV_RUN_VALUE_OPTS.contains(&token.as_str()) {
-            args.next()?;
-        }
-    }
-    None
-}
-
-/// Split `rest` (after `uv run`) into leading uv options and the inner command.
-/// Returns byte offsets `(opts_end, inner_start)` into `rest`, or `None` when
-/// no inner command follows. Quote-unaware by design: quoted values containing
-/// spaces mis-split, fail inner rewrite, and safely bypass.
-fn split_uv_run_opts(rest: &str) -> Option<(usize, usize)> {
-    let bytes = rest.as_bytes();
-    let mut pos = 0;
-    let mut opts_end = 0;
-    let mut skipped_any = false;
-    while pos < bytes.len() {
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-        if pos >= bytes.len() {
-            break;
-        }
-        let start = pos;
-        while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-        let token = &rest[start..pos];
-        if token == "--" {
-            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-                pos += 1;
+/// Locate the executable in both shell word spans and already-split uv argv.
+pub(crate) fn uv_run_index<'a>(words: impl Iterator<Item = &'a str>) -> Option<usize> {
+    let mut words = words.enumerate();
+    while let Some((index, token)) = words.next() {
+        let (name, inline) = token
+            .split_once('=')
+            .map_or((token, false), |(k, _)| (k, true));
+        match name {
+            "--" if !inline => return words.next().map(|(i, _)| i),
+            "--project"
+            | "--directory"
+            | "--package"
+            | "--with"
+            | "-w"
+            | "--with-requirements"
+            | "--python"
+            | "-p"
+            | "--env-file"
+            | "--group"
+            | "--extra" => {
+                if !inline {
+                    words.next()?;
+                }
             }
-            return if pos < bytes.len() {
-                Some((opts_end, pos))
-            } else {
-                None
-            };
+            "--locked" | "--frozen" | "--no-sync" | "--offline" | "--no-progress" | "--quiet"
+            | "-q" | "--verbose" | "--isolated" | "--no-project" | "--no-env-file"
+            | "--refresh" | "--no-refresh" | "--active" | "--no-dev" | "--all-extras"
+            | "--exact"
+                if !inline => {}
+            _ if token.starts_with("-v") && token[1..].bytes().all(|b| b == b'v') => {}
+            _ if token.starts_with('-') && token != "-" => return None,
+            _ => return Some(index),
         }
-        if !is_uv_run_opt(token) {
-            // Non-option (inner command) or unknown flag: only split when we
-            // skipped at least one known option; otherwise None keeps the
-            // established fall-through to the `uv` handler.
-            if token.starts_with('-') {
-                return None;
-            }
-            return if skipped_any {
-                Some((opts_end, start))
-            } else {
-                None
-            };
-        }
-        skipped_any = true;
-        if !token.contains('=') && UV_RUN_VALUE_OPTS.contains(&token) {
-            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-                pos += 1;
-            }
-            if pos >= bytes.len() {
-                return None;
-            }
-            while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() {
-                pos += 1;
-            }
-        }
-        opts_end = pos;
     }
     None
 }
@@ -3601,8 +3505,19 @@ mod tests {
                 "uv run --locked --offline dbt build --select a",
                 "uv run --locked --offline rtk dbt build --select a",
             ),
-            // Bare `--` contributes no options: single spaces throughout.
             ("uv run -- dbt run", "uv run rtk dbt run"),
+            (
+                r#"uv run --project "my pytest project" dbt test"#,
+                r#"uv run --project "my pytest project" rtk dbt test"#,
+            ),
+            (
+                r"uv run --env-file=dev\ ls\ foo dbt run",
+                r"uv run --env-file=dev\ ls\ foo rtk dbt run",
+            ),
+            (
+                "uv run --frozen --no-dev -p 3.12 -w dbt --all-extras --exact dbt run",
+                "uv run --frozen --no-dev -p 3.12 -w dbt --all-extras --exact rtk dbt run",
+            ),
         ] {
             assert_eq!(
                 rewrite_command_no_prefixes(cmd, &[]),
