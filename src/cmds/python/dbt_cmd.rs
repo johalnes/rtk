@@ -1,13 +1,10 @@
-//! Guarded dbt result elision, after the existing TOML noise filter.
-//!
-//! `run` also owns the `rtk dbt` native entry point: bare and selected
-//! run/test/build reuse the fallback's TOML capture orchestration byte for
-//! byte, while everything else (other subcommands, unknown/malformed or
-//! output-changing flags, `--help`) passes straight to dbt.
-
+//! Compact dbt text logs only when the native footer accounts for every result.
 use crate::core::utils::{self, ChildArgExt};
+use crate::core::{toml_filter, tracking};
 use anyhow::Result;
 use regex::Regex;
+use std::ffi::OsString;
+use std::io::IsTerminal;
 use std::sync::LazyLock;
 
 static RESULT: LazyLock<Regex> = LazyLock::new(|| {
@@ -22,7 +19,7 @@ static RESULT: LazyLock<Regex> = LazyLock::new(|| {
 /// node words like `created`/`relation` in between).
 static V1_RESULT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(?:\d{2}:\d{2}:\d{2}\s+)?\s*\d+ of \d+ (OK|PASS|WARN|FAIL|ERROR|SKIP)\b.*\[(OK|PASS|WARN|FAIL|ERROR|SKIP)(?:[^\]]*)\]$",
+        r"^(?:\d{2}:\d{2}:\d{2}\s+)?\s*\d+ of \d+ (OK|PASS|WARN|FAIL|ERROR|SKIP)\b.*\[(OK|PASS|WARN|FAIL|ERROR|SKIP|INSERT \d+)\b[^\]]*\]$",
     )
     .unwrap()
 });
@@ -97,33 +94,7 @@ fn summarize_fusion(lines: &[&str], footer: usize) -> Option<String> {
         fields[3].unwrap_or(0),
         fields[4].unwrap_or(0).checked_add(fields[5].unwrap_or(0))?,
     ];
-    if expected
-        .iter()
-        .try_fold(0usize, |sum, count| sum.checked_add(*count))?
-        != total
-    {
-        return None;
-    }
-    let mut observed = [0usize; 4];
-    let mut removed = vec![false; lines.len()];
-    for (index, line) in lines[..footer].iter().enumerate() {
-        // Do not classify text embedded in a diagnostic section as node outcomes.
-        if line.contains("Errors and Warnings") {
-            return None;
-        }
-        if let Some(result) = RESULT.captures(line.trim_end_matches(['\r', '\n'])) {
-            let category = match &result[1] {
-                "Succeeded" | "Passed" => 0,
-                "Warned" => 1,
-                "Failed" => 2,
-                "Skipped" => 3,
-                _ => unreachable!(),
-            };
-            observed[category] += 1;
-            removed[index] = category == 0 || category == 3;
-        }
-    }
-    finish_summarize(lines, observed, expected, removed)
+    finish_summarize(lines, footer, total, expected, &RESULT)
 }
 
 /// Guarded elision for dbt Core 1.x output: the single `Done. PASS=… TOTAL=…`
@@ -159,14 +130,23 @@ fn summarize_v1(lines: &[&str]) -> Option<String> {
     }
     let total = fields[6]?;
     let expected = [
-        fields[0].unwrap_or(0),
-        fields[1].unwrap_or(0),
-        fields[2].unwrap_or(0),
-        fields[3]
-            .unwrap_or(0)
+        fields[0]?,
+        fields[1]?,
+        fields[2]?,
+        fields[3]?
             .checked_add(fields[4].unwrap_or(0))?
             .checked_add(fields[5].unwrap_or(0))?,
     ];
+    finish_summarize(lines, footer, total, expected, &V1_RESULT)
+}
+
+fn finish_summarize(
+    lines: &[&str],
+    footer: usize,
+    total: usize,
+    expected: [usize; 4],
+    pattern: &Regex,
+) -> Option<String> {
     if expected
         .iter()
         .try_fold(0usize, |sum, count| sum.checked_add(*count))?
@@ -181,32 +161,27 @@ fn summarize_v1(lines: &[&str]) -> Option<String> {
         if line.contains("Errors and Warnings") {
             return None;
         }
-        if let Some(result) = V1_RESULT.captures(line.trim_end_matches(['\r', '\n'])) {
-            if result[1] != result[2] {
+        if let Some(result) = pattern.captures(line.trim_end_matches(['\r', '\n'])) {
+            // Core reports a seed's row count in place of the final OK.
+            if let Some(status) = result.get(2).map(|m| m.as_str())
+                && status != &result[1]
+                && !(&result[1] == "OK"
+                    && status.starts_with("INSERT ")
+                    && line.contains(" OK loaded seed file "))
+            {
                 return None;
             }
-            let category = match &result[2] {
-                "OK" | "PASS" => 0,
-                "WARN" => 1,
-                "FAIL" | "ERROR" => 2,
-                "SKIP" => 3,
+            let category = match &result[1] {
+                "Succeeded" | "Passed" | "OK" | "PASS" => 0,
+                "Warned" | "WARN" => 1,
+                "Failed" | "FAIL" | "ERROR" => 2,
+                "Skipped" | "SKIP" => 3,
                 _ => unreachable!(),
             };
             observed[category] += 1;
             removed[index] = category == 0 || category == 3;
         }
     }
-    finish_summarize(lines, observed, expected, removed)
-}
-
-/// Shared tail: elide success/skip lines only when every observed result
-/// matches the expected counts and at least one line is removed.
-fn finish_summarize(
-    lines: &[&str],
-    observed: [usize; 4],
-    expected: [usize; 4],
-    removed: Vec<bool>,
-) -> Option<String> {
     if observed != expected || !removed.iter().any(|remove| *remove) {
         return None;
     }
@@ -220,28 +195,69 @@ fn finish_summarize(
     )
 }
 
-/// Native `rtk dbt` entry point (tickets 1+2: bare and selected commands).
-///
-/// `rtk dbt --help` stays native RTK help. Bare and selected run/test/build
-/// invocations that match the conservative eligibility grammar are filtered
-/// with exact forwarded argv; everything else (other subcommands, unknown or
-/// malformed flags, output-changing modes, `rtk dbt run --help`) delegates to
-/// dbt itself so dbt owns syntax errors and selection semantics.
-pub fn run(cli_args: &[String], verbose: u8) -> Result<i32> {
-    if cli_args.is_empty() {
+/// Native and path-qualified invocations use the same policy.
+pub fn run(argv: &[OsString], verbose: u8) -> Result<i32> {
+    let args = &argv[1..];
+    if argv[0] == "dbt"
+        && (args.is_empty() || matches!(args, [arg] if arg == "-h" || arg == "--help"))
+    {
         print_native_help();
         return Ok(0);
     }
-    // Only bare `-h`/`--help` shows wrapper help. Every other leading flag
-    // (`--version`, `--unknown-flag`, …) passes through to dbt with exact argv.
-    if cli_args.len() == 1 && matches!(cli_args[0].as_str(), "-h" | "--help") {
-        print_native_help();
-        return Ok(0);
+    let label = tracking::args_display(argv);
+    if verbose > 0 {
+        eprintln!("Running: {label}");
     }
-    match selection_eligible(cli_args) {
-        Some(subcommand) => run_filtered(subcommand, cli_args, verbose),
-        None => run_passthrough(cli_args, verbose),
+    if !toml_filter::toml_disabled()
+        && can_capture()
+        && let Some(words) = argv
+            .iter()
+            .map(|a| a.to_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+        && let Some(sub) = selection_eligible(&words[1..])
+        && let Some(filter) = toml_filter::find_matching_filter(&format!("dbt {sub}"))
+        && filter.name == "dbt"
+    {
+        return toml_filter::run_matched_capture(&words, filter, None, Some(sub));
     }
+
+    let timer = tracking::TimedExecution::start();
+    let mut cmd = match argv[0].to_str() {
+        Some(exe) => utils::resolved_command(exe),
+        None => std::process::Command::new(&argv[0]),
+    };
+    match cmd.child_args(args).status() {
+        Ok(status) => {
+            timer.track_passthrough(&label, &format!("rtk fallback: {label}"));
+            Ok(utils::exit_code_from_status(&status, &label))
+        }
+        Err(e) => {
+            eprintln!("[rtk: {e}]");
+            Ok(127)
+        }
+    }
+}
+
+fn can_capture() -> bool {
+    // Authentication can prompt on either stream before reading a reply.
+    if std::io::stdin().is_terminal() {
+        return false;
+    }
+    #[cfg(unix)]
+    if crate::cmds::system::search::stdin_is_readable() {
+        return false;
+    }
+    let format = std::env::var("DBT_LOG_FORMAT").unwrap_or_default();
+    matches!(
+        format.to_ascii_lowercase().as_str(),
+        "" | "text" | "default"
+    ) && ["DBT_QUIET", "DBT_DEBUG"].iter().all(|key| {
+        let flag = std::env::var(key).unwrap_or_default();
+        matches!(
+            flag.to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no" | "off" | "n" | "f"
+        )
+    })
 }
 
 /// Option value arity. Values stay opaque: never split, rewritten or
@@ -332,11 +348,7 @@ fn skip_option(
 /// options with correct arities, no stray positionals, no help/version or
 /// output-changing flags. Unknown or malformed input yields None so the exact
 /// argv passes through unchanged and dbt owns the response.
-///
-/// `pub(crate)` so hook rewriting (`discover::registry`) and the absolute-path
-/// fallback (`main::run_fallback`) share the exact eligibility policy with the
-/// native entry point — one definition, no second matcher to drift.
-pub(crate) fn selection_eligible(cli_args: &[String]) -> Option<&str> {
+fn selection_eligible(cli_args: &[String]) -> Option<&str> {
     let mut index = 0;
     let subcommand = loop {
         let token = cli_args.get(index)?;
@@ -364,162 +376,16 @@ pub(crate) fn selection_eligible(cli_args: &[String]) -> Option<&str> {
     Some(subcommand)
 }
 
-/// Rewrite eligibility for a normalized `dbt ...` command string (basename
-/// already stripped, e.g. `dbt run --select x`). Uses minimal shell-like
-/// splitting (single/double quotes group spaces; unbalanced quotes fail
-/// closed to bypass). Bare `dbt run`/`test`/`build` are trivially eligible.
 pub(crate) fn rewrite_eligible(normalized: &str) -> bool {
-    let Some(tokens) = split_shell_words(normalized) else {
-        return false;
-    };
-    if tokens.first().is_some_and(|base| base == "dbt") {
-        selection_eligible(&tokens[1..]).is_some()
-    } else {
-        false
-    }
-}
-
-/// Minimal shell-word split for rewrite eligibility only: spaces outside
-/// `'...'`/`"..."` separate tokens; quotes group but are stripped (matching
-/// what the shell passes as argv). Backslash escapes the next char outside
-/// quotes. Unbalanced quotes return `None` → caller bypasses rewriting.
-fn split_shell_words(command: &str) -> Option<Vec<String>> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_token = false;
-    let mut quote: Option<char> = None;
-    let mut chars = command.chars();
-    while let Some(c) = chars.next() {
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
-                } else {
-                    current.push(c);
-                }
-            }
-            None => match c {
-                '\'' | '"' => {
-                    quote = Some(c);
-                    in_token = true;
-                }
-                '\\' => {
-                    if let Some(next) = chars.next() {
-                        current.push(next);
-                        in_token = true;
-                    } else {
-                        return None;
-                    }
-                }
-                c if c.is_whitespace() => {
-                    if in_token {
-                        tokens.push(std::mem::take(&mut current));
-                        in_token = false;
-                    }
-                }
-                _ => {
-                    current.push(c);
-                    in_token = true;
-                }
-            },
-        }
-    }
-    if quote.is_some() {
-        return None;
-    }
-    if in_token {
-        tokens.push(current);
-    }
-    Some(tokens)
-}
-
-/// Env overrides can change the console output without any argv flag; bypass
-/// so the text noise rules never touch JSON or altered logging output.
-/// `pub(crate)` for the absolute-path fallback, which mirrors the native check.
-pub(crate) fn output_env_safe() -> bool {
-    let json_log = ["DBT_LOG_FORMAT", "DBT_LOG_FORMAT_FILE"]
-        .iter()
-        .any(|key| matches!(std::env::var(key).as_deref(), Ok("json" | "otel")));
-    let suppressed = ["DBT_QUIET", "DBT_DEBUG"]
-        .iter()
-        .any(|key| std::env::var(key).is_ok_and(|value| !value.is_empty()));
-    !json_log && !suppressed
-}
-
-/// Guarded capture for one eligible run/test/build invocation (bare or
-/// selected). Delegates to the shared `run_matched_capture` orchestration
-/// (same function the generic fallback uses): same merged-stream join, same
-/// TOML filter + footer guard, same tee/recall recovery, same tracking
-/// labels. The TOML `dbt` filter is matched on the bare `dbt <subcommand>`
-/// prefix; the child argv stays the exact original token sequence.
-/// `RTK_NO_TOML=1` degrades to the fallback's streaming passthrough.
-fn run_filtered(subcommand: &str, cli_args: &[String], verbose: u8) -> Result<i32> {
-    if verbose > 0 {
-        eprintln!("Running: dbt {}", cli_args.join(" "));
-    }
-    if output_env_safe() && !crate::core::toml_filter::toml_disabled() {
-        let raw_command = format!("dbt {subcommand}");
-        if let Some(filter) = crate::core::toml_filter::find_matching_filter(&raw_command)
-            && filter.name == "dbt"
-        {
-            let child_args: Vec<String> = std::iter::once("dbt".to_string())
-                .chain(cli_args.iter().cloned())
-                .collect();
-            return crate::core::toml_filter::run_matched_capture(
-                "dbt",
-                &raw_command,
-                &child_args,
-                filter,
-                None,
-                Some(subcommand),
-            );
-        }
-    }
-    run_passthrough(cli_args, verbose)
-}
-
-/// Streaming passthrough with exact argv, explicit stdin, and exit status.
-fn run_passthrough(cli_args: &[String], verbose: u8) -> Result<i32> {
-    if verbose > 0 {
-        eprintln!("Running: dbt {}", cli_args.join(" "));
-    }
-    let full_argv: Vec<String> = std::iter::once("dbt".to_string())
-        .chain(cli_args.iter().cloned())
-        .collect();
-    run_native_passthrough(&full_argv, Some(verbose))
-}
-
-/// Streaming passthrough with explicit stdin and exit status.
-///
-/// `full_argv[0]` is the display/executable name, the rest are child args.
-/// String-based here (argv comes from Clap); byte edge cases stay on the
-/// fallback path which reads `std::env::args()` directly.
-fn run_native_passthrough(full_argv: &[String], verbose: Option<u8>) -> Result<i32> {
-    let timer = crate::core::tracking::TimedExecution::start();
-    let raw_command = full_argv.join(" ");
-    let mut cmd = utils::resolved_command("dbt");
-    cmd.child_args(full_argv.iter().skip(1));
-    cmd.stdin(std::process::Stdio::inherit())
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit());
-    match cmd.status() {
-        Ok(status) => {
-            timer.track_passthrough(&raw_command, &format!("rtk fallback: {raw_command}"));
-            if verbose.unwrap_or(0) > 0 {
-                eprintln!("dbt passthrough: {:?}", full_argv);
-            }
-            Ok(utils::exit_code_from_status(&status, &raw_command))
-        }
-        Err(e) => {
-            eprintln!("[rtk: {}]", e);
-            Ok(127)
-        }
-    }
+    let words = crate::discover::lexer::shell_split(normalized);
+    words.first().is_some_and(|exe| exe == "dbt")
+        && crate::discover::registry::quotes_balanced(normalized)
+        && selection_eligible(&words[1..]).is_some()
 }
 
 fn print_native_help() {
     println!(
-        "Compact dbt Fusion run/test/build output — strip startup banner and dividers, keep results and full diagnostics\n\
+        "Compact dbt Core and Fusion run/test/build output. Interactive commands pass through.\n\
          \n\
          Usage: rtk dbt <COMMAND> [ARGS]...\n\
          \n\
@@ -824,6 +690,7 @@ mod tests {
         for footer in [
             // No v1 footer at all.
             "",
+            "00:00:00  Done. PASS=2 TOTAL=2",
             // Category sum does not equal TOTAL.
             "00:00:00  Done. PASS=2 WARN=0 ERROR=0 SKIP=0 NO-OP=0 REUSED=0 TOTAL=3",
             "00:00:00  Done. PASS=2 WARN=0 ERROR=0 SKIP=0 NO-OP=0 REUSED=0 TOTAL=1",

@@ -24,13 +24,12 @@ use std::time::{Duration, Instant};
 const PROMPT: &[u8] = b"PROMPT>";
 const WAIT: Duration = Duration::from_secs(8);
 
-// Skip uv options (and separate values) to reach the inner command. `--active`
-// is deliberately absent from the production tables.
+// Skip uv options and their values to reach the inner command.
 const UV_SHIM: &str = r#"#!/bin/sh
 shift
 while [ $# -gt 0 ]; do
   case "$1" in
-    --project|--directory|--package|--with|--with-requirements|--python|--env-file|--group|--extra) shift 2 ;;
+    --project|--directory|--package|--with|-w|--with-requirements|--python|-p|--env-file|--group|--extra) shift 2 ;;
     --) shift; break ;;
     -*) shift ;;
     *) break ;;
@@ -177,7 +176,11 @@ fn uv_run_dbt_debug_streams_prompts_before_stdin() {
     let dir = tempfile::tempdir().unwrap();
     setup(dir.path());
     let dbt_abs = dir.path().join("dbt").to_string_lossy().into_owned();
-    let cases: [&[&str]; 7] = [
+    let cases: &[&[&str]] = &[
+        &["uv", "run", "--unknown", "dbt", "run"],
+        &["dbt", "run"],
+        &["dbt", "test", "--select", "x"],
+        &[&dbt_abs, "build"],
         &["uv", "run", "dbt", "debug"],
         &[
             "uv",
@@ -232,6 +235,9 @@ fn uv_run_non_dbt_program_keeps_generic_filtering() {
     for args in [
         &["uv", "run", "--project", "dbt", "prog"][..],
         &["uv", "run", "--project=dbt", "prog"][..],
+        &["uv", "run", "--unknown", "prog"][..],
+        &["uv", "run", "--no-dev", "--active", "prog"][..],
+        &["uv", "run", "-p", "3.12", "-w", "dbt", "prog"][..],
     ] {
         let out = run(dir.path(), args);
         assert_eq!(out.code, Some(1), "{args:?}");

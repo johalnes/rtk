@@ -313,16 +313,16 @@ rtk summary <long command>      # Heuristic summary
 rtk proxy <command>             # Raw passthrough + tracking
 ```
 
-For `dbt run`, `dbt test`, and `dbt build` (Fusion v2 and Core 1.x), successful and skipped
-node lines are omitted only when their counts agree with a complete native summary
-(`Summary:` on Fusion, `Done. PASS=…` on Core 1.x).
-Warnings, failures, diagnostics, and summary totals stay visible. A recovery hint
-opens the original output (normally `rtk recall <id>`); if recovery is disabled or
-unavailable, RTK keeps the full raw output. Missing or inconsistent summaries retain
-individual results. Selection and context flags (`--select`/`-s`, `--exclude`,
-`--selector`, `--target`, `--vars`, etc.) filter the same way with exact argument
-forwarding; unknown, output-changing (`--log-format`, `--help`, ...), or malformed
-flags pass through unchanged.
+RTK compacts noninteractive `dbt run`, `test` and `build` text logs from Fusion and Core 1.x.
+It hides successful and skipped nodes only when the native totals match and the
+full log fits in recovery storage. Use `rtk recall <id>` to see the original log.
+Warnings and errors stay visible on their original streams.
+
+Selectors and context flags such as `--select`, `--exclude`, `--target` and `--vars`
+reach dbt unchanged. RTK passes through JSON, unfamiliar options and interactive
+commands so login prompts remain visible. On Unix, a terminal, pipe, socket or
+file on stdin enables passthrough. Use `rtk dbt build </dev/null` to compact a
+noninteractive build from a terminal.
 
 ### Token Savings Analytics
 ```bash

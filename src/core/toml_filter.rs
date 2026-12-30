@@ -435,20 +435,8 @@ pub fn command_matches_filter(command: &str) -> bool {
     MATCH_SET.is_match(command)
 }
 
-/// Execute one already-matched argv through the TOML capture orchestration:
-/// merged stdout+stderr capture, TOML filter, tee/recall recovery, tracking.
-/// Shared by the generic fallback and native command entry points so both
-/// stay byte-identical.
-///
-/// `executable` selects the binary (`dbt` or an absolute path); `lookup_cmd`
-/// drives filter matching; `child_args` are the exact forwarded child argv;
-/// `parse_error` records a parse-failure row when `Some` (the generic fallback
-/// path; native dispatch passes `None` and tracking goes through `timer`
-/// alone). `dbt_subcommand` enables the guarded dbt footer elision for bare
-/// run/test/build (`None` keeps the plain TOML result).
+/// Shared capture for the generic TOML fallback and eligible dbt commands.
 pub fn run_matched_capture(
-    executable: &str,
-    lookup_cmd: &str,
     child_args: &[String],
     filter: &CompiledFilter,
     parse_error: Option<&str>,
@@ -457,55 +445,49 @@ pub fn run_matched_capture(
     use crate::core::utils::ChildArgExt;
     let raw_command = child_args.join(" ");
     let timer = crate::core::tracking::TimedExecution::start();
-    let result = if filter.filter_stderr {
-        crate::core::utils::resolved_command(executable)
-            .child_args(child_args.iter().skip(1))
-            .stdin(std::process::Stdio::inherit())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output()
-    } else {
-        crate::core::utils::resolved_command(executable)
-            .child_args(child_args.iter().skip(1))
-            .stdin(std::process::Stdio::inherit())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
-            .output()
-    };
+    let mut cmd = crate::core::utils::resolved_command(&child_args[0]);
+    cmd.child_args(&child_args[1..])
+        .stdin(std::process::Stdio::inherit());
+    if !filter.filter_stderr {
+        cmd.stderr(std::process::Stdio::inherit());
+    }
+    let result = cmd.output();
     match result {
         Ok(output) => {
             let exit_code = crate::core::utils::exit_code_from_output(&output, &raw_command);
+            use std::io::{self, Write};
+            let dbt = dbt_subcommand.is_some();
+            if dbt {
+                io::stderr().write_all(&output.stderr)?;
+                // A project can enable JSON independently of flags and environment.
+                if std::str::from_utf8(&output.stdout)
+                    .ok()
+                    .is_none_or(|text| text.is_empty() || text.trim_start().starts_with(['{', '[']))
+                {
+                    io::stdout().write_all(&output.stdout)?;
+                    timer.track_passthrough(&raw_command, &format!("rtk:toml {raw_command}"));
+                    return Ok(exit_code);
+                }
+            }
             let stdout_raw = crate::core::utils::decode_process_output(&output.stdout);
             let stderr_raw = crate::core::utils::decode_process_output(&output.stderr);
-            let combined_raw = if filter.filter_stderr {
-                crate::core::utils::merge_captured_streams(&stdout_raw, &stderr_raw)
-            } else {
-                stdout_raw.to_string()
-            };
-            let success = output.status.success();
-            let (mut filtered, mut loss) = apply_filter_with_info(filter, &combined_raw);
-            // dbt needs a cross-line count check that the TOML noise filter cannot express.
-            // No child_args length check: the native path forwards selected argv
-            // (e.g. `run --select x`) and eligibility is enforced by
-            // `dbt_cmd::selection_eligible` + `summarize` footer validation.
-            // The fallback only sets `dbt_subcommand` for bare argv anyway.
-            let dbt_summary = match (filter.name.as_str(), dbt_subcommand) {
-                ("dbt", Some(sub))
-                    if matches!(lookup_cmd, "dbt run" | "dbt test" | "dbt build") =>
-                {
-                    crate::cmds::python::dbt_cmd::summarize(&filtered, sub)
-                }
-                _ => None,
-            };
-            let summarized = dbt_summary.is_some();
-            if let Some(summary) = dbt_summary {
+            let combined_raw = crate::core::utils::merge_captured_streams(&stdout_raw, &stderr_raw);
+            let raw = if dbt { &stdout_raw } else { &combined_raw };
+            let (mut filtered, mut loss) = apply_filter_with_info(filter, raw);
+            if let Some(sub) = dbt_subcommand
+                && let Some(summary) = crate::cmds::python::dbt_cmd::summarize(&filtered, sub)
+            {
                 filtered = summary;
                 loss = Lossiness::Whole;
             }
             let lossy = !matches!(loss, Lossiness::None);
-            let hint = if summarized {
-                crate::core::tee::force_tee_hint(&combined_raw, &raw_command)
-            } else if !success {
+            let hint = if dbt
+                && (lossy
+                    || (!output.status.success()
+                        && combined_raw.len() >= crate::core::tee::MIN_TEE_SIZE))
+            {
+                crate::core::tee::complete_tee_hint(&combined_raw, &raw_command)
+            } else if !output.status.success() {
                 crate::core::tee::tee_and_hint(&combined_raw, &raw_command, exit_code)
             } else {
                 match &loss {
@@ -523,11 +505,15 @@ pub fn run_matched_capture(
                     }
                 }
             };
-            let shown = if lossy && hint.is_none() {
-                crate::core::runner::emit_guarded(&combined_raw, None, &combined_raw)
+            let mut shown = if lossy && hint.is_none() {
+                io::stdout().write_all(raw.as_bytes())?;
+                raw.clone()
             } else {
-                crate::core::runner::emit_guarded(&filtered, hint.as_deref(), &combined_raw)
+                crate::core::runner::emit_guarded(&filtered, hint.as_deref(), raw)
             };
+            if dbt {
+                shown.push_str(&stderr_raw);
+            }
             timer.track(
                 &raw_command,
                 &format!("rtk:toml {}", raw_command),

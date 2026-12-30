@@ -23,7 +23,7 @@ use std::sync::LazyLock;
 /// searches the file; `rg foo < /dev/null`, a character device, searches the cwd instead).
 /// `!is_terminal()` is wider and wrongly matches that `/dev/null` case.
 #[cfg(unix)]
-fn stdin_is_readable() -> bool {
+pub(crate) fn stdin_is_readable() -> bool {
     use std::os::fd::AsFd;
     use std::os::unix::fs::FileTypeExt;
     std::io::stdin()

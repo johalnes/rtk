@@ -166,6 +166,25 @@ mod child_argv {
     }
 
     #[test]
+    fn non_utf8_paths_reach_dbt_verbatim() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        stub_dbt(dir.path());
+        let tool = dir.path().join("dbt");
+        for exe in ["dbt", tool.to_str().unwrap()] {
+            let out = command(dir.path(), &[exe, "run", "--project-dir"])
+                .arg(std::ffi::OsStr::from_bytes(b"./proj-\xff"))
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            assert_eq!(
+                fs::read(argv_file(dir.path())).unwrap(),
+                b"run\n--project-dir\n./proj-\xff\n"
+            );
+        }
+    }
+
+    #[test]
     fn subcommand_help_forwards_to_child() {
         let dir = tempfile::tempdir().unwrap();
         stub_dbt(dir.path());
